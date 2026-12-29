@@ -2,6 +2,10 @@
 Changelog for package mbf_msgs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.3.0 (2026-12-29)
+------------------
+* No changes
+
 1.2.1 (2026-07-23)
 ------------------
 * Remove ament_cmake_ros dependency
