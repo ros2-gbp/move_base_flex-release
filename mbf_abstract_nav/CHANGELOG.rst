@@ -2,6 +2,18 @@
 Changelog for package mbf_abstract_nav
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.3.2 (2027-01-01)
+------------------
+* Fix canceling get_path and refine_path: the planner and plan refiner plugins are now told to cancel, instead of waiting until they are done
+* Fix ``move_base`` never replanning and ignoring the initial values of ``planner_frequency``, ``oscillation_timeout`` and ``oscillation_distance``, see #402
+
+1.3.1 (2026-12-29)
+------------------
+* Fix crash when an action is destructed while a goal is still running: threads are now joined before the members they use are destructed
+* Fix crash on Ctrl+C while a goal is still running, see #413
+* Fix null pointer access in move_base when the robot oscillates and no recovery is possible
+* Run tests isolated, each in its own ROS domain
+
 1.3.0 (2026-12-29)
 ------------------
 * Add AbstractPluginFactorySet and PluginlibFactory. AbstractNavigationServer now loads and initializes plugins with them, see #409
