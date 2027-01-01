@@ -2,6 +2,14 @@
 Changelog for package mbf_utility
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.3.2 (2027-01-01)
+------------------
+* No changes
+
+1.3.1 (2026-12-29)
+------------------
+* No changes
+
 1.3.0 (2026-12-29)
 ------------------
 * Rename headers from .h to .hpp. The old .h headers still work, but are obsolete and will be removed in 2.0.0
