@@ -2,6 +2,15 @@
 Changelog for package mbf_simple_nav
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.3.2 (2027-01-01)
+------------------
+* SimplePluginFactorySet: pass the shared transform buffer to planners and plan refiners
+
+1.3.1 (2026-12-29)
+------------------
+* Fix deadlock in the integration test: stop the executor before destructing the nodes
+* Run tests isolated, each in its own ROS domain
+
 1.3.0 (2026-12-29)
 ------------------
 * Add SimplePluginFactorySet, which creates and initializes the mbf_simple_core plugins, see #409
