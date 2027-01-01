@@ -1,5 +1,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <action_msgs/msg/goal_status_array.hpp>
+#include <atomic>
+#include <mbf_simple_core/simple_plan_refiner.hpp>
+#include <mbf_simple_core/simple_planner.hpp>
 #include <mbf_simple_nav/simple_navigation_server.hpp>
 #include <mbf_test_utility/robot_simulator.hpp>
 #include <optional>
@@ -137,15 +141,24 @@ protected:
     return future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
   }
 
+  void stopExecutor()
+  {
+    executor_ptr_->cancel();
+    if (executor_thread_ptr_ && executor_thread_ptr_->joinable()) {
+      executor_thread_ptr_->join();
+    }
+  }
+
   void TearDown() override
   {
+    // Stop the executor first. Otherwise, its threads might still use the nodes while we destruct them.
+    stopExecutor();
     // nav_server needs to be destructed before we can call rclcpp::shutdown.
     // Otherwise, we might still have goal handles that crash when they reach their terminal state, because the goal doesn't exist at the lower rcl layer.
     nav_server_ptr_.reset();
     nav_server_node_ptr_.reset();
     robot_sim_node_ptr_.reset();
     rclcpp::shutdown();
-    executor_thread_ptr_->join();
   }
 
   std::shared_ptr<mbf_abstract_nav::AbstractNavigationServer> nav_server_ptr_;
@@ -372,6 +385,37 @@ TEST_F(SimpleNavIntegrationTest, startActionServersTwiceIsHarmless)
   EXPECT_THAT(goal_handle.get(), NotNull());
 }
 
+// Regression tests: destructing the server while goals are running must not crash (#413)
+struct SimpleNavDestructionTest : public SimpleNavIntegrationTest
+{
+protected:
+  void startEndlessMoveBaseGoal()
+  {
+    initRosNode(default_node_options_);
+    robot_sim_node_ptr_->set_parameter(rclcpp::Parameter("is_robot_stuck", true)); // never reaches the goal
+
+    mbf_msgs::action::MoveBase::Goal move_base_goal;
+    move_base_goal.target_pose = get_path_goal_.target_pose;
+    const auto goal_handle = action_client_move_base_ptr_->async_send_goal(move_base_goal);
+    ASSERT_TRUE(wait_until_future_complete(goal_handle));
+    ASSERT_THAT(goal_handle.get(), NotNull());
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let move_base proceed to exe_path
+  }
+};
+
+TEST_F(SimpleNavDestructionTest, destructsWhileMoveBaseGoalIsRunning)
+{
+  startEndlessMoveBaseGoal();
+  // the server is destructed in TearDown()
+}
+
+TEST_F(SimpleNavDestructionTest, destructsAfterShutdownWhileMoveBaseGoalIsRunning)
+{
+  startEndlessMoveBaseGoal();
+  stopExecutor(); // the robot simulator cannot handle a shutdown while it is running
+  rclcpp::shutdown(); // as with Ctrl+C: the context is already shut down when the server is destructed in TearDown()
+}
+
 // Regression test: move_base must fall back to the loaded recovery behaviors if the goal specifies none (#397)
 TEST_F(SimpleNavIntegrationTest, moveBaseActionUsesLoadedRecoveryBehaviorsWhenStuck)
 {
@@ -391,4 +435,116 @@ TEST_F(SimpleNavIntegrationTest, moveBaseActionUsesLoadedRecoveryBehaviorsWhenSt
 
   EXPECT_EQ(future_result.get().result->outcome, mbf_msgs::action::MoveBase::Result::SUCCESS);
   EXPECT_FALSE(robot_sim_node_ptr_->get_parameter("is_robot_stuck").as_bool());
+}
+
+// Regression tests: move_base must apply its parameters at startup and replan while following a path (#402)
+struct SimpleNavReplanningTest : public SimpleNavIntegrationTest
+{
+protected:
+  void initReplanningTest(rclcpp::NodeOptions node_options)
+  {
+    initRosNode(
+      node_options
+      .append_parameter_override("planner_frequency", 10.0)
+      .append_parameter_override("recovery_enabled", false));
+    exe_path_status_sub_ = robot_sim_node_ptr_->create_subscription<action_msgs::msg::GoalStatusArray>(
+      "/simple_nav/exe_path/_action/status", rclcpp::QoS(10).transient_local(),
+      [this](const action_msgs::msg::GoalStatusArray::ConstSharedPtr msg) {
+        exe_path_goal_count_ = msg->status_list.size();
+      });
+    robot_sim_node_ptr_->set_parameter(rclcpp::Parameter("is_robot_stuck", true)); // keeps exe_path running
+    move_base_goal_.target_pose = get_path_goal_.target_pose;
+  }
+
+  rclcpp::Subscription<action_msgs::msg::GoalStatusArray>::SharedPtr exe_path_status_sub_;
+  std::atomic<size_t> exe_path_goal_count_{0}; // every new plan is a new goal
+  mbf_msgs::action::MoveBase::Goal move_base_goal_;
+};
+
+TEST_F(SimpleNavReplanningTest, moveBaseReplansForEveryGoal)
+{
+  initReplanningTest(default_node_options_);
+  for (const double goal_x : {1.0, -1.0}) {
+    robot_sim_node_ptr_->set_parameter(rclcpp::Parameter("is_robot_stuck", true));
+    const size_t previous_count = exe_path_goal_count_;
+    move_base_goal_.target_pose.pose.position.x = goal_x;
+    const auto goal_handle = action_client_move_base_ptr_->async_send_goal(move_base_goal_);
+    ASSERT_TRUE(wait_until_future_complete(goal_handle));
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    EXPECT_GE(exe_path_goal_count_, previous_count + 3);
+
+    robot_sim_node_ptr_->set_parameter(rclcpp::Parameter("is_robot_stuck", false));
+    const auto future_result = action_client_move_base_ptr_->async_get_result(goal_handle.get());
+    ASSERT_TRUE(wait_until_future_complete(future_result));
+    EXPECT_EQ(future_result.get().result->outcome, mbf_msgs::action::MoveBase::Result::SUCCESS);
+  }
+}
+
+TEST_F(SimpleNavReplanningTest, moveBaseAppliesOscillationTimeoutAtStartup)
+{
+  initReplanningTest(
+    rclcpp::NodeOptions(default_node_options_)
+    .append_parameter_override("oscillation_timeout", 0.5)
+    .append_parameter_override("oscillation_angle", 0.0)); // disables the oscillation detection of exe_path
+  const auto goal_handle = action_client_move_base_ptr_->async_send_goal(move_base_goal_);
+  ASSERT_TRUE(wait_until_future_complete(goal_handle));
+  const auto future_result = action_client_move_base_ptr_->async_get_result(goal_handle.get());
+  ASSERT_TRUE(wait_until_future_complete(future_result));
+  EXPECT_EQ(future_result.get().result->outcome, mbf_msgs::action::MoveBase::Result::OSCILLATION);
+
+  // no replanning after move_base gave up
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  const size_t final_count = exe_path_goal_count_;
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  EXPECT_EQ(exe_path_goal_count_, final_count);
+}
+
+// TODO(2.0.0): remove the following plugins and tests together with initialize(name, node_handle)
+struct PlannerWithoutInitialize : public mbf_simple_core::SimplePlanner
+{
+  uint32_t makePlan(
+    const geometry_msgs::msg::PoseStamped &, const geometry_msgs::msg::PoseStamped &, double,
+    std::vector<geometry_msgs::msg::PoseStamped> &, double &, std::string &) override {return 0;}
+  bool cancel() override {return true;}
+};
+
+struct PlannerWithDeprecatedInitialize : public PlannerWithoutInitialize
+{
+  void initialize(const std::string name, const rclcpp::Node::SharedPtr &) override {name_ = name;}
+  std::string name_;
+};
+
+struct PlanRefinerWithoutInitialize : public mbf_simple_core::SimplePlanRefiner
+{
+  uint32_t applyRefinement(
+    const std::vector<geometry_msgs::msg::PoseStamped> &, std::vector<geometry_msgs::msg::PoseStamped> &,
+    float &, float &, float &, std::string &) override {return 0;}
+  bool cancel() override {return true;}
+};
+
+struct PlanRefinerWithDeprecatedInitialize : public PlanRefinerWithoutInitialize
+{
+  void initialize(const std::string name, const rclcpp::Node::SharedPtr &) override {name_ = name;}
+  std::string name_;
+};
+
+// Plugins that only override initialize(name, node_handle) must still be initialized
+TEST(DeprecatedInitializeTest, isStillCalled)
+{
+  PlannerWithDeprecatedInitialize planner;
+  static_cast<mbf_simple_core::SimplePlanner &>(planner).initialize("planner", nullptr, nullptr);
+  EXPECT_EQ(planner.name_, "planner");
+
+  PlanRefinerWithDeprecatedInitialize plan_refiner;
+  static_cast<mbf_simple_core::SimplePlanRefiner &>(plan_refiner).initialize("refiner", nullptr, nullptr);
+  EXPECT_EQ(plan_refiner.name_, "refiner");
+}
+
+TEST(DeprecatedInitializeTest, throwsIfNoInitializeIsOverridden)
+{
+  PlannerWithoutInitialize planner;
+  EXPECT_THROW(planner.initialize("planner", nullptr, nullptr), std::logic_error);
+
+  PlanRefinerWithoutInitialize plan_refiner;
+  EXPECT_THROW(plan_refiner.initialize("refiner", nullptr, nullptr), std::logic_error);
 }
