@@ -2,6 +2,17 @@
 Changelog for package rviz_mbf_plugins
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+1.3.2 (2027-01-01)
+------------------
+* Add plan refiners to the goal actions panel: a chain of refiners can be applied between planner and controller
+* Move the server and plugin selection of the goal actions panel into the respective boxes
+* Add option to the goal actions panel to only plan and refine, without executing the path
+* Fix crash if the list of planners or controllers is not set or has the wrong type
+
+1.3.1 (2026-12-29)
+------------------
+* No changes
+
 1.3.0 (2026-12-29)
 ------------------
 * Export dependencies, so that downstream packages can link against the plugins, see #408
